@@ -10,9 +10,11 @@
 
 - **部分内置能力用不了**：联网搜索、文件检索、Computer Use 这类依赖上游专门支持的功能都不可用（CoStrict 网关只接受 `function` 类型工具，各家原生格式实测均被拒绝），只有你自己定义的函数工具能正常调用。三个入口（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）的处理一致：内置工具与函数工具混用时内置部分被剔除、其余正常转发；**请求里只有内置工具时会直接返回明确报错**——静默剔除会让模型在"被暗示用工具却没有工具"时把幻觉当结果输出（Claude Code 的 WebSearch 子请求就是这种形态，报错能让它如实提示搜索失败）。
 
-- **图片要挑模型，而且必须使用 base64/data URL**：只有支持视觉的模型才能识别图片（用 `costrict-router models` 看 `IMAGE` 列）。CoStrict 当前明确拒绝远程图片 URL，本工具会在本地直接返回 400，也不会代为下载远程图片，以免引入 SSRF 风险。
+- **图片要挑模型，而且必须使用 base64/data URL**：只有支持视觉的模型才能识别图片（用 `costrict-router models` 看 `IMAGE` 列）。上游拒绝远程图片 URL（2026-12-10 实测：返回 400 `fetch object failed`，http 与 https 均如此），本工具会在本地直接返回 400，也不会代为下载远程图片，以免引入 SSRF 风险。上游明确声明不支持图片的模型（`supportsImages: false`）会把图片分片替换成一段提示文本继续请求，而不是整单拒绝——这样模型会如实说明"没有图片可描述"，而不是报错或幻觉。
 
-- **思考力度控制不精确**：模型自带思考过程并会原样透传，但你无法精确指定思考预算，相关参数只能粗略生效甚至被忽略。如果某个模型只用于简单子任务，可以在配置文件里按模型整体关闭思考，见 [configuration.md](configuration.md) 的 `disable_thinking`（并非所有模型都支持）。
+  图片本身必须是合法编码：损坏的图片（如 PNG 的 CRC 校验失败）上游会返回 400 `channel_error: Invalid Argument`，看起来像模型不支持视觉，实际是图有问题。
+
+- **思考力度控制不精确**：模型自带思考过程并会原样透传，但你无法精确指定思考预算，相关参数只能粗略生效甚至被忽略。DeepSeek 系列模型会自动带上思考开关（与 CoStrict CLI 直连时一致）；其他模型原样透传你在请求里写的 `thinking` 字段。如果某个模型只用于简单子任务，可以在配置文件里按模型整体关闭思考，见 [configuration.md](configuration.md) 的 `disable_thinking`（并非所有模型都支持）。
 
 - **强制工具选择会按模型降级**：DeepSeek thinking 模式不接受 `required` 或指定函数；Kimi 的流式 thinking 模式也不接受。为避免请求直接失败，本工具会将这些组合降级为 `auto`，因此“必须调用”主要依靠提示词保证。
 
@@ -21,3 +23,5 @@
 以上两条降级都可以在配置文件里按模型关闭——上游修复限制后无需等待新版本，见 [configuration.md](configuration.md) 的 `model_policy_overrides`。
 
 - **token 计数是本地估算**：`/v1/messages/count_tokens` 由本工具在本地按字符启发式估算（上游没有对应接口），数字量级正确但并非上游分词器的精确结果，仅用于客户端跟踪上下文用量。
+
+- **输出被截断时不自动续写**：回复撞到输出上限时，本工具把截断信号原样交给客户端（原生入口 `finish_reason: length`、Messages 的 `stop_reason: max_tokens`、Responses 的 `status: incomplete`），并在本工具日志里记一条 WARN。CoStrict CLI 在这种情况下会自动续写工具调用，但它的工具循环在自己手里；本工具是代理，续写会改变你客户端看到的对话内容，所以只做提示。如果你遇到"工具调用没反应""文件只写了一半"，先看日志确认是否撞了上限——提高 `max_tokens` 即可。

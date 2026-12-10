@@ -22,12 +22,15 @@ _单文件 • 跨平台 • 自动续期 • 多格式兼容_
 | --- | --- |
 | 🔁 **多格式兼容** | 支持 Chat Completions（原生）、Responses（转换）、Messages（转换） |
 | 🔐 **登录态持久化** | 生成 CoStrict 登录链接，登录成功后持久化 token 和本地配置 |
-| ♻️ **Token 自动刷新** | 根据 JWT 过期时间提前刷新，无感使用 |
+| ♻️ **Token 自动刷新** | 临近过期 30 分钟时自动刷新，上游返回 401 时自动换新 token 重放 |
 | 🧭 **后台运行** | 支持 `start`、`stop`、`status`、`restart` |
 | 📚 **模型列表** | 查看当前账号可用模型、上下文窗口和视觉能力 |
 | 🩺 **连通自检** | `test` 命令实际发一条消息，验证能否连通后端大模型 |
+| 🩹 **截断可诊断** | 回复撞到输出上限时在日志里明确记录，避免"工具调用没反应"无从排查 |
 
 > CoStrict 原生仅支持 Chat Completions，其不支持的 Responses / Messages 格式由本工具在本地转换
+
+> 客户端身份对齐 [CoStrict CLI](https://github.com/zgsm-ai/costrict-cli)（`csc`）：登录参数、请求头、设备标识都按 csc 的实现构造，上游看到的与 csc 直连一致
 
 ## 📦 安装
 

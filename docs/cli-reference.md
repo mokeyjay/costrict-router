@@ -26,9 +26,13 @@
 | 参数 | 说明 |
 | --- | --- |
 | `--base-url` | CoStrict 服务端地址 |
-| `--url` | CoStrict 插件生成的登录 URL |
+| `--url` | CoStrict 客户端生成的登录 URL（可从 `csc login` 的输出里复制） |
 | `--config` | 指定配置文件路径 |
 | `--timeout` | 登录轮询超时时间，默认 `5m` |
+
+登录参数与请求头对齐 CoStrict CLI（`csc`）：`plugin_version` 与 `vscode_version` 都传 `costrict-cli-<csc 版本>`，`uri_scheme` 为 `costrict-cli`。轮询间隔 5 秒，最多 120 次。
+
+`machine_code` 按 csc 的算法取 `sha256(平台-主机名-用户名)`，同一台机器始终得到同一个值。已经登录过的配置会保留原有的 `machine_code`——重算会让上游看到设备突变，可能影响配额与设备统计。需要彻底对齐时，删掉配置里的 `machine_code` 再重新 `login`。
 
 ### `serve`
 
