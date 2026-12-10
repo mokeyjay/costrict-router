@@ -30,8 +30,6 @@ _单文件 • 跨平台 • 自动续期 • 多格式兼容_
 
 > CoStrict 原生仅支持 Chat Completions，其不支持的 Responses / Messages 格式由本工具在本地转换
 
-> 客户端身份对齐 [CoStrict CLI](https://github.com/zgsm-ai/costrict-cli)（`csc`）：登录参数、请求头、设备标识都按 csc 的实现构造，上游看到的与 csc 直连一致
-
 ## 📦 安装
 
 ### 本地运行

@@ -22,6 +22,9 @@ const (
 	// DefaultURIScheme 对应 csc 登录参数 uri_scheme。
 	DefaultURIScheme = "costrict-cli"
 	// RefererURL 对应 csc fetch.ts 的 HTTP-Referer。
+	//
+	// 这是 csc 写死并上报给上游的头值，不是可访问的仓库地址（csc 未开源）：
+	// 上游按它识别客户端，改动会让 Router 在上游眼里不再像 csc。
 	RefererURL = "https://github.com/zgsm-ai/costrict-cli"
 	// Title 对应 csc fetch.ts 的 X-Title。
 	Title = "CoStrict-CLI"
