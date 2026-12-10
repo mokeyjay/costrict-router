@@ -11,7 +11,9 @@ import (
 
 	"costrict-router/internal/auth"
 	"costrict-router/internal/config"
+	"costrict-router/internal/gitctx"
 	"costrict-router/internal/i18n"
+	"costrict-router/internal/ids"
 	"costrict-router/internal/logx"
 	"costrict-router/internal/proxy"
 )
@@ -21,6 +23,21 @@ type Service struct {
 	cfg        config.Config
 	mu         sync.RWMutex
 	logger     *logx.Logger
+
+	// inflight 让并发请求复用同一次刷新，对齐 csc tokenManager 的 inflightRefresh。
+	// 上游 refresh_token 是一次性轮换的：并发各自刷新会让后到的请求拿已失效的
+	// refresh_token 去换 token，全部失败并引发 401 风暴。
+	inflightMu sync.Mutex
+	inflight   *refreshCall
+
+	// httpClient 仅供测试注入；为 nil 时 auth.NewClient 用自己的默认客户端。
+	httpClient *http.Client
+}
+
+// refreshCall 是一次进行中的刷新；done 关闭时等待的调用方读取结果。
+type refreshCall struct {
+	done chan struct{}
+	err  error
 }
 
 func New(configPath string, cfg config.Config, logger *logx.Logger) *Service {
@@ -38,25 +55,103 @@ func (s *Service) Config() config.Config {
 	return s.cfg
 }
 
+// refreshBuffer 对齐 csc 的 ACCESS_TOKEN_REFRESH_BUFFER_MS：距离过期不足 30 分钟就刷新。
+const refreshBuffer = 30 * time.Minute
+
 func (s *Service) EnsureFreshToken(ctx context.Context) error {
-	// 请求进入前统一刷新临近过期的 token，并把新 token 回写到配置文件。
+	return s.refresh(ctx, false, "")
+}
+
+// RecoverFrom401 在上游返回 401 时自愈，对齐 csc 的 recoverFrom401。
+//
+// staleAccessToken 是刚才被上游拒绝的那个 token：若配置里的 token 已经换过且仍然有效，
+// 说明别的请求已经刷新成功，直接用它重放，不必再刷新一次。返回的 token 为空表示
+// 无法恢复，调用方应放弃重放并把原始 401 返回给客户端。
+func (s *Service) RecoverFrom401(ctx context.Context, staleAccessToken string) (string, error) {
+	if latest := s.Config(); latest.AccessToken != staleAccessToken && !auth.ExpiresWithin(latest.AccessToken, 0) {
+		return latest.AccessToken, nil
+	}
+	err := s.refresh(ctx, true, staleAccessToken)
+	if err != nil {
+		// 刷新失败后再看一眼：可能并发的另一个请求刚好刷新成功。
+		if latest := s.Config(); latest.AccessToken != staleAccessToken && !auth.ExpiresWithin(latest.AccessToken, 0) {
+			return latest.AccessToken, nil
+		}
+		return "", err
+	}
+	return s.Config().AccessToken, nil
+}
+
+// refresh 执行刷新。force 为真时跳过有效期判断；staleAccessToken 非空时，
+// 若配置里的 token 已经不同于它（别的请求已刷新）就直接复用，不再发起刷新。
+func (s *Service) refresh(ctx context.Context, force bool, staleAccessToken string) error {
+	if !force && !s.needsRefresh() {
+		return nil
+	}
+	// 串行化：同一个 stale token 只让第一个调用方真正去刷新，其余复用结果。
+	s.inflightMu.Lock()
+	if s.inflight != nil {
+		call := s.inflight
+		s.inflightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	call := &refreshCall{done: make(chan struct{})}
+	s.inflight = call
+	s.inflightMu.Unlock()
+
+	err := s.doRefresh(ctx, force, staleAccessToken)
+	call.err = err
+	close(call.done)
+
+	s.inflightMu.Lock()
+	s.inflight = nil
+	s.inflightMu.Unlock()
+	return err
+}
+
+// needsRefresh 判断当前 token 是否临近过期。
+func (s *Service) needsRefresh() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.LoggedIn() && auth.ExpiresWithin(s.cfg.AccessToken, refreshBuffer)
+}
+
+// doRefresh 真正向 OIDC 接口换 token 并把结果写回配置。
+func (s *Service) doRefresh(ctx context.Context, force bool, staleAccessToken string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if !s.cfg.LoggedIn() {
 		return errors.New(i18n.T("not logged in; run costrict-router login first", "未登录，请先执行 costrict-router login"))
 	}
-	if !auth.ExpiresWithin(s.cfg.AccessToken, 24*time.Hour) {
+	// 并发的另一个请求已经把 token 换掉了：复用它，不再消耗一次性的 refresh_token。
+	if staleAccessToken != "" && s.cfg.AccessToken != staleAccessToken && !auth.ExpiresWithin(s.cfg.AccessToken, 0) {
+		return nil
+	}
+	if !force && !auth.ExpiresWithin(s.cfg.AccessToken, refreshBuffer) {
 		return nil
 	}
 	if s.logger != nil {
 		s.logger.Infof(i18n.T("access token expires soon; refreshing", "access token 即将过期，开始刷新"))
 	}
 	client := auth.NewClient(s.cfg.AuthParams())
+	if s.httpClient != nil {
+		client.HTTPClient = s.httpClient
+	}
 	tokens, err := client.RefreshToken(ctx, s.cfg.RefreshToken)
 	if err != nil {
 		if auth.IsExpired(s.cfg.AccessToken) {
 			return fmt.Errorf(i18n.T("access token expired and refresh failed: %w", "access token 已过期且刷新失败: %w"), err)
+		}
+		// 强制刷新（401 自愈）时刷新失败必须上报：调用方据此放弃重放。
+		// 常规预刷新失败则可以继续用尚未过期的 token。
+		if force {
+			return fmt.Errorf(i18n.T("token refresh failed: %w", "token 刷新失败: %w"), err)
 		}
 		if s.logger != nil {
 			s.logger.Warnf(i18n.T("token refresh failed; continuing with unexpired access token: %v", "token 刷新失败，继续使用尚未过期的 access token: %v"), err)
@@ -99,7 +194,7 @@ func (s *Service) nextRefreshDelay() time.Duration {
 	}
 	delay := 24 * time.Hour
 	if !cfg.AccessTokenExpiresAt.IsZero() {
-		accessDelay := time.Until(cfg.AccessTokenExpiresAt.Add(-24 * time.Hour))
+		accessDelay := time.Until(cfg.AccessTokenExpiresAt.Add(-refreshBuffer))
 		if accessDelay < delay {
 			delay = accessDelay
 		}
@@ -137,6 +232,8 @@ func Run(ctx context.Context, configPath string, cfg config.Config, addr string,
 		DebugFullRequest: debugFullRequest,
 		StatusToken:      shutdownToken,
 		Models:           proxy.NewModelResolver(),
+		Git:              gitctx.NewCollector(0),
+		SessionID:        ids.UUID(),
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

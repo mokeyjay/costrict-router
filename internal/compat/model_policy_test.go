@@ -185,3 +185,99 @@ func TestApplyUpstreamModelPolicyDisableThinking(t *testing.T) {
 		})
 	}
 }
+
+// thinking 默认行为对齐 csc 的 isOpenAIThinkingEnabled：deepseek 注入三件套。
+func TestApplyUpstreamModelPolicyThinkingTriple(t *testing.T) {
+	out, err := ApplyUpstreamModelPolicy([]byte(`{"model":"Tencent-deepseek-v4-pro","messages":[]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request map[string]any
+	if err := json.Unmarshal(out, &request); err != nil {
+		t.Fatal(err)
+	}
+	thinking, _ := request["thinking"].(map[string]any)
+	if thinking["type"] != "enabled" {
+		t.Fatalf("thinking = %v, want type=enabled", request["thinking"])
+	}
+	if request["enable_thinking"] != true {
+		t.Fatalf("enable_thinking = %v", request["enable_thinking"])
+	}
+	kwargs, _ := request["chat_template_kwargs"].(map[string]any)
+	if kwargs["thinking"] != true {
+		t.Fatalf("chat_template_kwargs = %v", request["chat_template_kwargs"])
+	}
+}
+
+// 非 deepseek 模型不注入。
+func TestApplyUpstreamModelPolicyNoThinkingForOtherModels(t *testing.T) {
+	for _, model := range []string{"Tencent-kimi-k2.6", "Baidu-glm-5.1", "Auto"} {
+		out, err := ApplyUpstreamModelPolicy([]byte(`{"model":"`+model+`","messages":[]}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var request map[string]any
+		if err := json.Unmarshal(out, &request); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"thinking", "enable_thinking", "chat_template_kwargs"} {
+			if _, ok := request[key]; ok {
+				t.Fatalf("模型 %s 不应注入 %s: %s", model, key, out)
+			}
+		}
+	}
+}
+
+// 客户端显式带 thinking 时不覆盖：Router 是代理，客户端意图优先。
+func TestApplyUpstreamModelPolicyRespectsClientThinking(t *testing.T) {
+	cases := map[string]string{
+		"thinking":             `{"model":"Tencent-deepseek-v4-pro","messages":[],"thinking":{"type":"disabled"}}`,
+		"enable_thinking":      `{"model":"Tencent-deepseek-v4-pro","messages":[],"enable_thinking":false}`,
+		"chat_template_kwargs": `{"model":"Tencent-deepseek-v4-pro","messages":[],"chat_template_kwargs":{"thinking":false}}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, err := ApplyUpstreamModelPolicy([]byte(body), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var request map[string]any
+			if err := json.Unmarshal(out, &request); err != nil {
+				t.Fatal(err)
+			}
+			if thinking, ok := request["thinking"].(map[string]any); ok && thinking["type"] == "enabled" {
+				t.Fatalf("客户端已指定 %s 时不应注入 enabled: %s", name, out)
+			}
+			if request["enable_thinking"] == true {
+				t.Fatalf("客户端已指定 %s 时不应注入 enable_thinking=true: %s", name, out)
+			}
+		})
+	}
+}
+
+// disable_thinking 必须清掉三件套的其余两项，否则自相矛盾。
+func TestApplyUpstreamModelPolicyDisableThinkingClearsTriple(t *testing.T) {
+	overrides := map[string]ModelPolicyOverride{
+		"tencent-deepseek-v4-pro": {DisableThinking: true},
+	}
+	out, err := ApplyUpstreamModelPolicy(
+		[]byte(`{"model":"Tencent-deepseek-v4-pro","messages":[],"enable_thinking":true,"chat_template_kwargs":{"thinking":true}}`),
+		overrides)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request map[string]any
+	if err := json.Unmarshal(out, &request); err != nil {
+		t.Fatal(err)
+	}
+	thinking, _ := request["thinking"].(map[string]any)
+	if thinking["type"] != "disabled" {
+		t.Fatalf("thinking = %v, want disabled", request["thinking"])
+	}
+	if _, ok := request["enable_thinking"]; ok {
+		t.Fatalf("enable_thinking 应被清除: %s", out)
+	}
+	if _, ok := request["chat_template_kwargs"]; ok {
+		t.Fatalf("chat_template_kwargs 应被清除: %s", out)
+	}
+}

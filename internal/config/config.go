@@ -109,20 +109,20 @@ func Load(path string) (*Config, error) {
 
 func Default() Config {
 	cfg := Config{
-		Version:       1,
-		ListenAddr:    "127.0.0.1:14567",
-		MachineCode:   auth.GenerateMachineCode(),
-		Provider:      "casdoor",
-		PluginVersion: auth.DefaultPluginVersion,
-		VSCodeVersion: auth.DefaultVSCodeVersion,
-		URIScheme:     "vscode",
+		Version:     1,
+		ListenAddr:  "127.0.0.1:14567",
+		MachineCode: auth.GenerateMachineCode(),
+		Provider:    "casdoor",
+		URIScheme:   auth.DefaultURIScheme,
 	}
 	cfg.ApplyDefaults()
 	return cfg
 }
 
 func (c *Config) ApplyDefaults() {
-	// 只补齐缺失字段，避免覆盖用户已经持久化的登录参数和偏好配置；插件和 VS Code 版本例外，低于内置版本时会升级。
+	// 只补齐缺失字段，避免覆盖用户已经持久化的登录参数和偏好配置。
+	// 客户端身份相关字段（plugin_version / vscode_version / uri_scheme）始终对齐当前 csc 版本，
+	// 旧配置里的扩展时代取值会在下次读写时被替换掉。
 	if c.Version == 0 {
 		c.Version = 1
 	}
@@ -135,11 +135,17 @@ func (c *Config) ApplyDefaults() {
 	if c.Provider == "" {
 		c.Provider = "casdoor"
 	}
-	c.PluginVersion = auth.NormalizePluginVersion(c.PluginVersion)
-	c.VSCodeVersion = auth.NormalizeVSCodeVersion(c.VSCodeVersion)
-	if c.URIScheme == "" {
-		c.URIScheme = "vscode"
-	}
+	c.PluginVersion = auth.PluginVersion()
+	c.VSCodeVersion = auth.PluginVersion()
+	c.URIScheme = auth.DefaultURIScheme
+	c.BaseURL = NormalizeBaseURL(c.BaseURL)
+}
+
+// NormalizeBaseURL 去掉用户可能带上的 /chat-rag/api/v1 后缀和结尾斜杠，
+// 与 csc 的 getCoStrictBaseURL 一致。Router 自己拼接该前缀，避免出现重复路径。
+func NormalizeBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return strings.TrimSuffix(trimmed, "/chat-rag/api/v1")
 }
 
 func (c *Config) Save(path string) error {
@@ -185,13 +191,10 @@ func (c *Config) AuthParams() auth.LoginParams {
 
 func (c *Config) ApplyLoginParams(params auth.LoginParams) {
 	params = params.WithDefaults()
-	c.BaseURL = strings.TrimRight(params.BaseURL, "/")
+	c.BaseURL = params.BaseURL
 	c.MachineCode = params.MachineCode
 	c.State = params.State
 	c.Provider = params.Provider
-	c.PluginVersion = params.PluginVersion
-	c.VSCodeVersion = params.VSCodeVersion
-	c.URIScheme = params.URIScheme
 	c.ApplyDefaults()
 }
 

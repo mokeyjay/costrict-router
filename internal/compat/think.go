@@ -27,8 +27,9 @@ func splitInlineThink(content string) (thinking, rest string) {
 	return thinking, rest
 }
 
-// resolveReasoning 统一两种思考来源：优先用 reasoning_content 字段；该字段为空时，
-// 再尝试从 content 开头剥离内联的 <think>...</think>。返回最终的 (思考, 正文)。
+// resolveReasoning 统一两种思考来源：优先用上游的思考字段（reasoning_content / reasoning /
+// reasoning_details）；该字段为空时，再尝试从 content 开头剥离内联的 <think>...</think>。
+// 返回最终的 (思考, 正文)。
 func resolveReasoning(reasoningContent, content string) (reasoning, text string) {
 	if reasoningContent != "" {
 		return reasoningContent, content

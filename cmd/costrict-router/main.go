@@ -25,6 +25,7 @@ import (
 	"costrict-router/internal/auth"
 	"costrict-router/internal/catalog"
 	"costrict-router/internal/config"
+	"costrict-router/internal/gitctx"
 	"costrict-router/internal/i18n"
 	"costrict-router/internal/ids"
 	"costrict-router/internal/logx"
@@ -194,11 +195,8 @@ func cmdLogin(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	tokens, err := client.PollToken(ctx, 3*time.Second)
+	tokens, err := client.PollToken(ctx)
 	if err != nil {
-		return err
-	}
-	if err := client.CheckStatus(ctx, tokens.AccessToken); err != nil {
 		return err
 	}
 	if err := cfg.ApplyTokens(tokens); err != nil {
@@ -550,21 +548,17 @@ func sendChatProbe(ctx context.Context, cfg config.Config, model, prompt string)
 	if err != nil {
 		return "", err
 	}
-	requestID := ids.UUID()
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cfg.AccessToken)
-	req.Header.Set("User-Agent", auth.PluginUserAgent(cfg.PluginVersion))
-	req.Header.Set("X-Request-ID", requestID)
-	req.Header.Set("zgsm-request-id", requestID)
-	req.Header.Set("zgsm-task-id", ids.UUID())
-	req.Header.Set("x-user-id", cfg.UserID)
+	auth.ApplyDefaultHeaders(req.Header)
+	req.Header.Set("X-Request-ID", ids.UUIDv7())
+	req.Header.Set("X-Session-Id", ids.UUID())
+	req.Header.Set("agent-type", auth.DefaultAgentType)
 	req.Header.Set("zgsm-client-id", cfg.MachineCode)
-	req.Header.Set("zgsm-provider", "costrict")
-	req.Header.Set("x-caller", "chat")
-	req.Header.Set("x-quota-identity", "system")
-	req.Header.Set("X-Costrict-Version", auth.NormalizePluginVersion(cfg.PluginVersion))
-	req.Header.Set("x-costrict-idea", auth.EditorType)
+	for key, value := range gitctx.NewCollector(0).Get().Headers() {
+		req.Header.Set(key, value)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -1423,10 +1417,10 @@ func fetchModels(ctx context.Context, cfg config.Config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	auth.ApplyDefaultHeaders(req.Header, cfg.PluginVersion)
+	// 与 csc 的 fetchCoStrictModels 一致：模型列表只带 Authorization / Accept / User-Agent。
 	req.Header.Set("Authorization", "Bearer "+cfg.AccessToken)
-	req.Header.Set("X-Request-ID", ids.UUID())
-	req.Header.Set("x-user-id", cfg.UserID)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", auth.UserAgent())
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -1692,6 +1686,11 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+// validOrNewMachineCode 沿用配置里已有的 machine_code，仅在缺失或格式非法时重新生成。
+//
+// auth.GenerateMachineCode 现在按 CoStrict CLI 的算法取 sha256(platform-hostname-username)，
+// 同一台机器始终得到同一个值。已登录用户的旧随机值会被保留：重算会让上游看到设备突变，
+// 可能影响配额与设备统计，需要彻底对齐时删掉配置里的 machine_code 再重新 login。
 func validOrNewMachineCode(value string) string {
 	if auth.ValidMachineCode(value) {
 		return value

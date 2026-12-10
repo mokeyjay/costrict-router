@@ -3,6 +3,7 @@ package compat
 import (
 	"encoding/json"
 	"io"
+	"strings"
 )
 
 // 本包负责把 OpenAI Responses (/v1/responses) 与 Anthropic Messages (/v1/messages)
@@ -108,10 +109,39 @@ type chatChoice struct {
 }
 
 type chatChoiceMsg struct {
-	Role             string         `json:"role"`
-	Content          string         `json:"content"`
-	ReasoningContent string         `json:"reasoning_content,omitempty"`
-	ToolCalls        []chatToolCall `json:"tool_calls,omitempty"`
+	Role             string `json:"role"`
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+	// Reasoning 与 ReasoningDetails 是 reasoning_content 的另外两种上游写法，
+	// 对齐 csc 的 extractReasoning：有的模型用 reasoning，有的用 reasoning_details 数组。
+	Reasoning        string            `json:"reasoning,omitempty"`
+	ReasoningDetails []reasoningDetail `json:"reasoning_details,omitempty"`
+	ToolCalls        []chatToolCall    `json:"tool_calls,omitempty"`
+}
+
+// reasoningDetail 是 reasoning_details 数组的元素；只有带 text 的条目参与拼接。
+type reasoningDetail struct {
+	Text string `json:"text"`
+}
+
+// reasoningText 按 csc 的优先级取出思考文本：reasoning_content > reasoning > reasoning_details。
+func (m chatChoiceMsg) reasoningText() string {
+	if m.ReasoningContent != "" {
+		return m.ReasoningContent
+	}
+	if m.Reasoning != "" {
+		return m.Reasoning
+	}
+	return joinReasoningDetails(m.ReasoningDetails)
+}
+
+// joinReasoningDetails 拼接 reasoning_details 里所有带 text 的条目，与 csc 的 join("") 一致。
+func joinReasoningDetails(details []reasoningDetail) string {
+	var b strings.Builder
+	for _, detail := range details {
+		b.WriteString(detail.Text)
+	}
+	return b.String()
 }
 
 type chatUsage struct {
@@ -162,8 +192,23 @@ type chatChunkChoice struct {
 }
 
 type chatDelta struct {
-	Role             string         `json:"role,omitempty"`
-	Content          *string        `json:"content,omitempty"`
-	ReasoningContent *string        `json:"reasoning_content,omitempty"`
-	ToolCalls        []chatToolCall `json:"tool_calls,omitempty"`
+	Role             string  `json:"role,omitempty"`
+	Content          *string `json:"content,omitempty"`
+	ReasoningContent *string `json:"reasoning_content,omitempty"`
+	// Reasoning 与 ReasoningDetails 是 reasoning_content 的另外两种上游写法，
+	// 与 chatChoiceMsg 保持一致的识别规则。
+	Reasoning        *string           `json:"reasoning,omitempty"`
+	ReasoningDetails []reasoningDetail `json:"reasoning_details,omitempty"`
+	ToolCalls        []chatToolCall    `json:"tool_calls,omitempty"`
+}
+
+// reasoningText 按 csc 的优先级取出思考增量：reasoning_content > reasoning > reasoning_details。
+func (d chatDelta) reasoningText() string {
+	if d.ReasoningContent != nil && *d.ReasoningContent != "" {
+		return *d.ReasoningContent
+	}
+	if d.Reasoning != nil && *d.Reasoning != "" {
+		return *d.Reasoning
+	}
+	return joinReasoningDetails(d.ReasoningDetails)
 }

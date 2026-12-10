@@ -10,17 +10,32 @@ import (
 	"sync"
 	"time"
 
-	"costrict-router/internal/auth"
 	"costrict-router/internal/catalog"
+	"costrict-router/internal/compat"
 	"costrict-router/internal/config"
 	"costrict-router/internal/i18n"
-	"costrict-router/internal/ids"
 )
 
 // claudeModelPrefix 是给 Claude Code 的模型别名前缀。Claude Code 的 gatewayDiscovery 只把
 // id 以 claude/anthropic 开头的模型加入 /model 选择器，所以对它返回的 /v1/models 会给每个
 // 上游模型加上该前缀；入站请求再按需把前缀剥掉还原成真实上游模型名。
 const claudeModelPrefix = "claude-"
+
+// ModelMeta 是上游 /models 接口里 csc 会读取的扩展字段。
+//
+// csc 的 queryModelCoStrict 用它们决定 max_tokens 的参数名与取值、是否剥离图片；
+// 上游各模型的约定不同，所以必须按模型查表，不能全局硬编码。
+type ModelMeta struct {
+	// MaxTokensKey 是该模型接受的最大输出参数名，缺省为 max_tokens。
+	// 有的模型只认 max_completion_tokens，名字写错会被上游直接忽略。
+	MaxTokensKey string
+	// MaxTokens 是该模型允许的最大输出 token 数；为 0 表示上游未声明。
+	MaxTokens int
+	// SupportsImages 缺省为 true；只有上游显式声明 false 时才剥离图片。
+	SupportsImages bool
+	// HasSupportsImages 区分"上游声明了 false"与"上游没这个字段"。
+	HasSupportsImages bool
+}
 
 // ModelResolver 缓存上游可用模型列表，把未知模型名映射到第一个可用模型。
 //
@@ -30,6 +45,7 @@ const claudeModelPrefix = "claude-"
 type ModelResolver struct {
 	mu          sync.RWMutex
 	known       map[string]struct{}
+	meta        map[string]ModelMeta
 	fallback    string // 第一个可用模型（上游 /models 列表的首项）
 	fetchedAt   time.Time
 	lastAttempt time.Time
@@ -85,6 +101,13 @@ func (m *ModelResolver) stripClaudeAlias(requested string) string {
 	return requested
 }
 
+// Meta 返回模型的上游扩展字段；模型未知或缓存为空时返回零值（调用方按缺省处理）。
+func (m *ModelResolver) Meta(model string) ModelMeta {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.meta[model]
+}
+
 // shouldFetch 判断是否需要刷新缓存：未加载时按 retry 间隔重试，已加载时按 ttl 过期刷新。
 func (m *ModelResolver) shouldFetch() bool {
 	m.mu.RLock()
@@ -96,18 +119,27 @@ func (m *ModelResolver) shouldFetch() bool {
 	return now.Sub(m.fetchedAt) >= m.ttl
 }
 
-func (m *ModelResolver) update(ids []string) {
+func (m *ModelResolver) update(models []upstreamModel) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	known := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		if id != "" {
-			known[id] = struct{}{}
+	known := make(map[string]struct{}, len(models))
+	meta := make(map[string]ModelMeta, len(models))
+	for _, model := range models {
+		if model.ID == "" {
+			continue
+		}
+		known[model.ID] = struct{}{}
+		meta[model.ID] = ModelMeta{
+			MaxTokensKey:      model.MaxTokensKey,
+			MaxTokens:         model.MaxTokens,
+			SupportsImages:    model.SupportsImages != nil && *model.SupportsImages,
+			HasSupportsImages: model.HasSupportsImages(),
 		}
 	}
 	m.known = known
-	if len(ids) > 0 {
-		m.fallback = ids[0]
+	m.meta = meta
+	if len(models) > 0 && models[0].ID != "" {
+		m.fallback = models[0].ID
 	}
 	m.fetchedAt = time.Now()
 	m.lastAttempt = m.fetchedAt
@@ -118,6 +150,17 @@ func (m *ModelResolver) markAttempt() {
 	m.lastAttempt = time.Now()
 	m.mu.Unlock()
 }
+
+// upstreamModel 是上游 /models 接口的单项；字段名与 csc 读取的一致。
+type upstreamModel struct {
+	ID             string `json:"id"`
+	MaxTokensKey   string `json:"maxTokensKey"`
+	MaxTokens      int    `json:"maxTokens"`
+	SupportsImages *bool  `json:"supportsImages"`
+}
+
+// HasSupportsImages 区分上游显式声明 false 与没给这个字段：只有前者才剥离图片。
+func (m upstreamModel) HasSupportsImages() bool { return m.SupportsImages != nil }
 
 // ensureModels 按需刷新上游模型缓存（带 TTL 与失败退避，刷新经 fetchMu 串行化 + 双重检查）。
 func (h *Handler) ensureModels(ctx context.Context, cfg config.Config) {
@@ -130,18 +173,18 @@ func (h *Handler) ensureModels(ctx context.Context, cfg config.Config) {
 		return // 已被其它请求刷新
 	}
 	h.Models.markAttempt()
-	ids, err := h.fetchModelIDs(ctx, cfg)
+	models, err := h.fetchModels(ctx, cfg)
 	if err != nil {
 		if h.Logger != nil {
 			h.Logger.Warnf(i18n.T("failed to refresh model list for substitution: %v", "刷新模型替换列表失败: %v"), err)
 		}
 		return
 	}
-	h.Models.update(ids)
+	h.Models.update(models)
 }
 
-// fetchModelIDs 拉取上游可用模型 ID 列表（保持原始顺序，首项即 fallback）。
-func (h *Handler) fetchModelIDs(ctx context.Context, cfg config.Config) ([]string, error) {
+// fetchModels 拉取上游模型列表（保持原始顺序，首项即 fallback）。
+func (h *Handler) fetchModels(ctx context.Context, cfg config.Config) ([]upstreamModel, error) {
 	upstreamURL, err := joinURL(cfg.BaseURL, "/ai-gateway/api/v1/models")
 	if err != nil {
 		return nil, err
@@ -152,10 +195,7 @@ func (h *Handler) fetchModelIDs(ctx context.Context, cfg config.Config) ([]strin
 	if err != nil {
 		return nil, err
 	}
-	auth.ApplyDefaultHeaders(req.Header, cfg.PluginVersion)
-	req.Header.Set("Authorization", "Bearer "+cfg.AccessToken)
-	req.Header.Set("X-Request-ID", ids.UUID())
-	req.Header.Set("x-user-id", cfg.UserID)
+	applyModelListHeaders(req.Header, cfg)
 	resp, err := h.httpClient().Do(req)
 	if err != nil {
 		return nil, err
@@ -165,20 +205,12 @@ func (h *Handler) fetchModelIDs(ctx context.Context, cfg config.Config) ([]strin
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data []upstreamModel `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, err
 	}
-	ids := make([]string, 0, len(payload.Data))
-	for _, model := range payload.Data {
-		if model.ID != "" {
-			ids = append(ids, model.ID)
-		}
-	}
-	return ids, nil
+	return payload.Data, nil
 }
 
 // applyModelSubstitution 规整请求体里的模型名：先把 Claude Code 的 claude- 别名还原成真实
@@ -208,6 +240,43 @@ func (h *Handler) applyModelSubstitution(body []byte, preferredFallback string) 
 		h.Logger.Debugf(i18n.T("resolved model %q -> %q", "模型已规整 %q -> %q"), probe.Model, resolved)
 	}
 	return out
+}
+
+// applyUpstreamModelMeta 按上游 /models 声明的模型能力调整请求体，对齐 csc 的 queryModelCoStrict：
+//   - maxTokensKey：按模型改写最大输出参数名（有的模型只认 max_completion_tokens）
+//   - supportsImages=false：把图片分片替换成提示文本，让请求继续发出而不是被上游整单拒绝
+//
+// 模型列表未加载或模型未知时不做任何改写，保持原样透传。
+func (h *Handler) applyUpstreamModelMeta(body []byte) []byte {
+	if h.Models == nil {
+		return body
+	}
+	var probe struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil || probe.Model == "" {
+		return body
+	}
+	meta := h.Models.Meta(probe.Model)
+
+	if meta.MaxTokensKey != "" {
+		if updated, changed := compat.RewriteMaxTokensKey(body, meta.MaxTokensKey); changed {
+			body = updated
+			if h.Logger != nil && h.Logger.DebugEnabled() {
+				h.Logger.Debugf(i18n.T("rewrote max tokens key for model %q to %q", "模型 %q 的上限参数名改写为 %q"), probe.Model, meta.MaxTokensKey)
+			}
+		}
+	}
+
+	if meta.HasSupportsImages && !meta.SupportsImages {
+		if updated, changed := compat.StripChatImages(body); changed {
+			body = updated
+			if h.Logger != nil {
+				h.Logger.Infof(i18n.T("model %q does not support images; stripped image parts", "模型 %q 不支持图片，已剥离图片分片"), probe.Model)
+			}
+		}
+	}
+	return body
 }
 
 // addClaudeModelAlias 改写上游 /v1/models 响应：给每个模型 id 加 claude- 前缀，并在缺省时

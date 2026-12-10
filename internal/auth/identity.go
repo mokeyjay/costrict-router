@@ -4,52 +4,75 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"math/big"
+	"os"
+	"os/user"
 	"regexp"
-	"strconv"
-	"time"
+	"runtime"
+	"strings"
 )
 
 var machineCodePattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
+// GenerateMachineCode 按 csc 的算法生成 machine_code：
+// sha256("{platform}-{hostname}-{username}")，同一台机器上始终得到同一个值。
+//
+// 与 csc src/costrict/provider/credentials.ts 的 generateMachineId 对齐：
+// platform 取 Node os.platform() 的取值（Windows 为 win32），username 不含域前缀。
+// 上游用它在 zgsm-client-id 里标识设备，随机值会让 router 每次部署都像一台新机器。
 func GenerateMachineCode() string {
-	seed := GenerateUUIDLike() + strconv.FormatInt(time.Now().UnixNano(), 10)
-	sum := sha256.Sum256([]byte(seed))
+	sum := sha256.Sum256([]byte(machineIdentity()))
 	return hex.EncodeToString(sum[:])
+}
+
+// machineIdentity 拼出参与 machine_code 摘要的机器标识。
+// 取不到主机名或用户名时退化为空串，保证仍能产出稳定的 64 位十六进制值。
+func machineIdentity() string {
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = ""
+	}
+	return nodePlatform() + "-" + hostname + "-" + currentUsername()
+}
+
+// nodePlatform 把 runtime.GOOS 映射成 Node os.platform() 的取值。
+// 两者的差异只在 Windows：Go 是 windows，Node 是 win32。
+func nodePlatform() string {
+	if runtime.GOOS == "windows" {
+		return "win32"
+	}
+	return runtime.GOOS
+}
+
+// currentUsername 返回不含域前缀的当前用户名，对齐 Node os.userInfo().username
+// （Windows 下 Go 的 user.Current().Username 可能形如 "DOMAIN\\user"）。
+func currentUsername() string {
+	u, err := user.Current()
+	if err != nil || u.Username == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(u.Username, `\/`); i >= 0 {
+		return u.Username[i+1:]
+	}
+	return u.Username
 }
 
 func ValidMachineCode(value string) bool {
 	return machineCodePattern.MatchString(value)
 }
 
+// GenerateState 按 csc 的格式生成 OAuth state：两段 6 字节随机十六进制，用 . 连接。
 func GenerateState() string {
-	return randomBase36(12) + strconv.FormatInt(time.Now().UnixMilli(), 36)
+	return randomHex(6) + "." + randomHex(6)
 }
 
-func GenerateUUIDLike() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return hex.EncodeToString(b[:4]) + "-" +
-		hex.EncodeToString(b[4:6]) + "-" +
-		hex.EncodeToString(b[6:8]) + "-" +
-		hex.EncodeToString(b[8:10]) + "-" +
-		hex.EncodeToString(b[10:16])
-}
-
-func randomBase36(length int) string {
-	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
-	out := make([]byte, length)
-	for i := range out {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
-		if err != nil {
-			out[i] = alphabet[time.Now().UnixNano()%int64(len(alphabet))]
-			continue
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		// 随机源不可用时退化为固定长度零值，避免登录流程直接中断；
+		// state 只用于关联登录会话，不承载安全性。
+		for i := range b {
+			b[i] = 0
 		}
-		out[i] = alphabet[n.Int64()]
 	}
-	return string(out)
+	return hex.EncodeToString(b)
 }

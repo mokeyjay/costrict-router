@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,14 @@ import (
 	"costrict-router/internal/auth"
 	"costrict-router/internal/config"
 	"costrict-router/internal/logx"
+	"costrict-router/internal/testutil"
 )
 
 type fakeTokens struct {
-	cfg config.Config
+	cfg            config.Config
+	recoverCalls   int
+	refreshedToken string
+	refreshErr     error
 }
 
 func (f *fakeTokens) Config() config.Config {
@@ -28,8 +33,18 @@ func (f *fakeTokens) EnsureFreshToken(context.Context) error {
 	return nil
 }
 
+// RecoverFrom401 模拟自愈：refreshedToken 为空表示换不到 token，调用方应放弃重放。
+func (f *fakeTokens) RecoverFrom401(context.Context, string) (string, error) {
+	f.recoverCalls++
+	if f.refreshErr != nil || f.refreshedToken == "" {
+		return "", f.refreshErr
+	}
+	f.cfg.AccessToken = f.refreshedToken
+	return f.refreshedToken, nil
+}
+
 func TestForwardChatAddsCostrictHeaders(t *testing.T) {
-	// 验证聊天转发会改写到真实上游路径，并补齐 CoStrict 必需请求头。
+	// 验证聊天转发会改写到真实上游路径，并按 csc 的 createCoStrictFetch 补齐请求头。
 	apiKey, apiKeyHash := localAPIKeyForTest(t)
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/chat-rag/api/v1/chat/completions" {
@@ -38,18 +53,39 @@ func TestForwardChatAddsCostrictHeaders(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer access" {
 			t.Fatalf("authorization = %q", r.Header.Get("Authorization"))
 		}
-		if r.Header.Get("zgsm-client-id") != "machine" || r.Header.Get("x-user-id") != "user" {
+		if r.Header.Get("zgsm-client-id") != "machine" {
 			t.Fatalf("headers = %+v", r.Header)
 		}
-		// 客户端身份头需与官方扩展一致；配置里没有版本号时回落到内置版本。
-		if got, want := r.Header.Get("User-Agent"), "RooCode/3.52.1 plugin_vscode/"+auth.DefaultPluginVersion; got != want {
+		if got, want := r.Header.Get("User-Agent"), "csc/"+auth.DefaultClientVersion; got != want {
 			t.Fatalf("User-Agent = %q, want %q", got, want)
 		}
-		if got := r.Header.Get("X-Costrict-Version"); got != auth.DefaultPluginVersion {
-			t.Fatalf("X-Costrict-Version = %q", got)
+		if got, want := r.Header.Get("X-Costrict-Version"), "costrict-cli-"+auth.DefaultClientVersion; got != want {
+			t.Fatalf("X-Costrict-Version = %q, want %q", got, want)
 		}
-		if got := r.Header.Get("x-costrict-idea"); got != "Visual Studio Code" {
-			t.Fatalf("x-costrict-idea = %q", got)
+		if got := r.Header.Get("HTTP-Referer"); got != auth.RefererURL {
+			t.Fatalf("HTTP-Referer = %q", got)
+		}
+		if got := r.Header.Get("X-Title"); got != auth.Title {
+			t.Fatalf("X-Title = %q", got)
+		}
+		if got := r.Header.Get("zgsm-client-ide"); got != auth.ClientIDE {
+			t.Fatalf("zgsm-client-ide = %q", got)
+		}
+		if got := r.Header.Get("agent-type"); got != auth.DefaultAgentType {
+			t.Fatalf("agent-type = %q", got)
+		}
+		if got := r.Header.Get("X-Session-Id"); got != "session-1" {
+			t.Fatalf("X-Session-Id = %q", got)
+		}
+		// X-Request-ID 必须是 UUID v7（第三段以 7 开头）。
+		if got := r.Header.Get("X-Request-ID"); len(got) != 36 || got[14] != '7' {
+			t.Fatalf("X-Request-ID = %q", got)
+		}
+		// csc 不发的扩展专有头不应再出现在上游请求里。
+		for _, key := range []string{"x-user-id", "zgsm-provider", "x-caller", "x-quota-identity", "x-costrict-idea", "zgsm-request-id", "zgsm-task-id"} {
+			if value := r.Header.Get(key); value != "" {
+				t.Fatalf("%s 不应发送，实际 = %q", key, value)
+			}
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -67,8 +103,9 @@ func TestForwardChatAddsCostrictHeaders(t *testing.T) {
 			MachineCode:     "machine",
 			UserID:          "user",
 		}},
-		Client: client,
-		Logger: logx.New(&strings.Builder{}, false),
+		Client:    client,
+		Logger:    logx.New(&strings.Builder{}, false),
+		SessionID: "session-1",
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
@@ -668,4 +705,367 @@ func containsAny(s string, needles ...string) bool {
 		}
 	}
 	return false
+}
+
+func TestUpstream401TriggersTokenRefreshAndReplay(t *testing.T) {
+	// 对齐 csc 的 recoverFrom401：上游 401 时强制刷新 token 并换新 X-Request-ID 重放一次。
+	apiKey, apiKeyHash := localAPIKeyForTest(t)
+	var authHeaders []string
+	var requestIDs []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		requestIDs = append(requestIDs, r.Header.Get("X-Request-ID"))
+		if len(authHeaders) == 1 {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"token expired"}}`)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})}
+
+	tokens := &fakeTokens{
+		cfg: config.Config{
+			BaseURL:         "https://example.com",
+			AccessToken:     "stale",
+			RefreshToken:    "refresh",
+			LocalAPIKeyHash: apiKeyHash,
+		},
+		refreshedToken: "fresh",
+	}
+	handler := &Handler{Tokens: tokens, Client: client, Logger: logx.New(&strings.Builder{}, false)}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if tokens.recoverCalls != 1 {
+		t.Fatalf("RecoverFrom401 调用次数 = %d, want 1", tokens.recoverCalls)
+	}
+	if len(authHeaders) != 2 {
+		t.Fatalf("上游请求次数 = %d, want 2", len(authHeaders))
+	}
+	if authHeaders[0] != "Bearer stale" || authHeaders[1] != "Bearer fresh" {
+		t.Fatalf("Authorization 序列 = %v", authHeaders)
+	}
+	if requestIDs[0] == requestIDs[1] {
+		t.Fatalf("重放应使用新的 X-Request-ID，实际两次相同: %s", requestIDs[0])
+	}
+}
+
+func TestUpstream401DoesNotRetryTwice(t *testing.T) {
+	// 最多重放一次：第二次仍 401 时直接返回，不无限重试。
+	apiKey, apiKeyHash := localAPIKeyForTest(t)
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"unauthorized"}}`)),
+		}, nil
+	})}
+	tokens := &fakeTokens{
+		cfg: config.Config{
+			BaseURL:         "https://example.com",
+			AccessToken:     "stale",
+			RefreshToken:    "refresh",
+			LocalAPIKeyHash: apiKeyHash,
+		},
+		refreshedToken: "fresh",
+	}
+	handler := &Handler{Tokens: tokens, Client: client, Logger: logx.New(&strings.Builder{}, false)}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if calls != 2 {
+		t.Fatalf("上游请求次数 = %d, want 2", calls)
+	}
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+}
+
+func TestGatewayErrorInJSONNormalizedTo503(t *testing.T) {
+	// 网关用 200 携带 {"error":[{"ApiError":"..."}]}，原生入口也要改写成 503。
+	apiKey, apiKeyHash := localAPIKeyForTest(t)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":[{"ApiError":"channel_error"}]}`)),
+		}, nil
+	})}
+	handler := &Handler{
+		Tokens: &fakeTokens{cfg: config.Config{
+			BaseURL:         "https://example.com",
+			AccessToken:     "access",
+			RefreshToken:    "refresh",
+			LocalAPIKeyHash: apiKeyHash,
+		}},
+		Client: client,
+		Logger: logx.New(&strings.Builder{}, false),
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "channel_error") {
+		t.Fatalf("body 应保留网关错误信息: %s", rec.Body.String())
+	}
+}
+
+func TestGatewayErrorInSSEFirstFrameNormalizedTo503(t *testing.T) {
+	// 流式首帧是网关错误时改写为 503，且不能丢掉后续事件。
+	apiKey, apiKeyHash := localAPIKeyForTest(t)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := "data: {\"error\":[{\"ApiError\":\"upstream down\"}]}\n\ndata: [DONE]\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})}
+	handler := &Handler{
+		Tokens: &fakeTokens{cfg: config.Config{
+			BaseURL:         "https://example.com",
+			AccessToken:     "access",
+			RefreshToken:    "refresh",
+			LocalAPIKeyHash: apiKeyHash,
+		}},
+		Client: client,
+		Logger: logx.New(&strings.Builder{}, false),
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "upstream down") {
+		t.Fatalf("body 应保留网关错误信息: %s", rec.Body.String())
+	}
+}
+
+func TestSSEStreamPreservesEventsAfterPeek(t *testing.T) {
+	// 窥探首帧后必须把已读字节接回流：多事件流的内容不能丢。
+	apiKey, apiKeyHash := localAPIKeyForTest(t)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n" +
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n" +
+			"data: [DONE]\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})}
+	handler := &Handler{
+		Tokens: &fakeTokens{cfg: config.Config{
+			BaseURL:         "https://example.com",
+			AccessToken:     "access",
+			RefreshToken:    "refresh",
+			LocalAPIKeyHash: apiKeyHash,
+		}},
+		Client: client,
+		Logger: logx.New(&strings.Builder{}, false),
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	for _, want := range []string{"first", "second", "total_tokens"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("响应丢失了 %q: %s", want, body)
+		}
+	}
+}
+
+// 回归：换不到新 token 时必须放弃重放，把上游原始 401 返回给客户端。
+// 用同一个失效 token 再打一次只会浪费请求，且会掩盖上游的真实错误体。
+func TestUpstream401WithoutRecoveryDoesNotReplay(t *testing.T) {
+	apiKey, apiKeyHash := localAPIKeyForTest(t)
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"account suspended"}}`)),
+		}, nil
+	})}
+	// refreshedToken 为空：换不到 token。
+	tokens := &fakeTokens{
+		cfg: config.Config{
+			BaseURL:         "https://example.com",
+			AccessToken:     "stale",
+			RefreshToken:    "refresh",
+			LocalAPIKeyHash: apiKeyHash,
+		},
+		refreshErr: errors.New("refresh token invalid"),
+	}
+	handler := &Handler{Tokens: tokens, Client: client, Logger: logx.New(&strings.Builder{}, false)}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if calls != 1 {
+		t.Fatalf("换不到 token 时不应重放，上游请求次数 = %d, want 1", calls)
+	}
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	// 上游的原始错误体必须原样返回，不能被重放结果覆盖。
+	if !strings.Contains(rec.Body.String(), "account suspended") {
+		t.Fatalf("应返回上游原始 401 响应体: %s", rec.Body.String())
+	}
+}
+
+// 视觉模型图片必须原样透传给上游；非视觉模型必须剥离成提示文本。
+//
+// 图片由 compat 包的 validPNG 生成：手写 base64 曾用过一张 CRC 损坏的 PNG，
+// 上游返回 400 后被误判成"视觉模型不支持图片"。
+func TestImageForwardingAndStripping(t *testing.T) {
+	// 上游按模型名决定是否声明支持图片，模拟真实 /models 接口的 supportsImages 字段。
+	upstreamModels := `{"data":[
+		{"id":"vision-model","supportsImages":true},
+		{"id":"text-model","supportsImages":false}
+	]}`
+
+	tests := []struct {
+		name       string
+		model      string
+		wantImage  bool // 上游请求体里应保留图片
+		wantNotice bool // 上游请求体里应出现剥离提示
+	}{
+		{"视觉模型保留图片", "vision-model", true, false},
+		{"非视觉模型剥离图片", "text-model", false, true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			apiKey, apiKeyHash := localAPIKeyForTest(t)
+			var upstreamBody string
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/models") {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(upstreamModels)),
+					}, nil
+				}
+				body, _ := io.ReadAll(r.Body)
+				upstreamBody = string(body)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)),
+				}, nil
+			})}
+
+			handler := &Handler{
+				Tokens: &fakeTokens{cfg: config.Config{
+					BaseURL:         "https://example.com",
+					AccessToken:     "access",
+					RefreshToken:    "refresh",
+					LocalAPIKeyHash: apiKeyHash,
+				}},
+				Client: client,
+				Logger: logx.New(&strings.Builder{}, false),
+				Models: NewModelResolver(),
+			}
+
+			imageURL := testutil.ValidPNGDataURL(1)
+			reqBody := `{"model":"` + test.model + `","max_tokens":100,"messages":[{"role":"user","content":[` +
+				`{"type":"text","text":"What color?"},` +
+				`{"type":"image_url","image_url":{"url":"` + imageURL + `"}}]}]}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+			}
+			if test.wantImage && !strings.Contains(upstreamBody, "image_url") {
+				t.Fatalf("视觉模型应保留图片，上游请求体: %s", upstreamBody)
+			}
+			if !test.wantImage && strings.Contains(upstreamBody, "image_url") {
+				t.Fatalf("非视觉模型应剥离图片，上游请求体: %s", upstreamBody)
+			}
+			if test.wantNotice && !strings.Contains(upstreamBody, "An image was removed") {
+				t.Fatalf("剥离后应写入提示文本，上游请求体: %s", upstreamBody)
+			}
+		})
+	}
+}
+
+// 原生透传入口必须在本地拒绝远程图片 URL：上游返回的是含混的 channel_error
+// （fetch object failed），Router 也不代为下载以避免 SSRF。
+func TestNativeEntryRejectsRemoteImageURL(t *testing.T) {
+	apiKey, apiKeyHash := localAPIKeyForTest(t)
+	called := false
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		called = true
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})}
+	handler := &Handler{
+		Tokens: &fakeTokens{cfg: config.Config{
+			BaseURL:         "https://example.com",
+			AccessToken:     "access",
+			RefreshToken:    "refresh",
+			LocalAPIKeyHash: apiKeyHash,
+		}},
+		Client: client,
+		Logger: logx.New(&strings.Builder{}, false),
+	}
+
+	reqBody := `{"model":"m","messages":[{"role":"user","content":[` +
+		`{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+	}
+	if called {
+		t.Fatal("远程图片应在本地拒绝，不应转发到上游")
+	}
+	if !strings.Contains(rec.Body.String(), "远程图片") {
+		t.Fatalf("错误信息应说明原因: %s", rec.Body.String())
+	}
 }

@@ -2,97 +2,98 @@ package auth
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 )
 
-// 以下常量对齐 CoStrict 官方 VS Code 扩展（zgsm-ai/costrict）上报给上游的客户端身份，
-// 上游通过登录参数和请求头识别客户端版本，跟进上游发版时需同步更新。
+// 以下常量对齐 CoStrict CLI（@costrict/csc）的客户端身份，以它为唯一真理。
+// 上游通过登录参数和请求头识别客户端，跟进 csc 发版时需同步更新 DefaultClientVersion。
+//
+// 取值来源（csc 4.2.51）：
+//   - src/constants/branding.ts     —— URI_SCHEME
+//   - src/utils/clientVersion.ts    —— 版本号来自包 version
+//   - src/costrict/provider/oauth-params.ts —— 登录参数 plugin_version / vscode_version
+//   - src/costrict/provider/fetch.ts        —— 对话请求头
 const (
-	// DefaultPluginVersion 对应扩展 src/package.json 的 version，用于登录参数和 X-Costrict-Version 头。
-	DefaultPluginVersion = "3.0.23"
-	// DefaultVSCodeVersion 对应扩展登录参数里的 vscode.version，取 VS Code 当前稳定版。
-	DefaultVSCodeVersion = "1.143.0"
-	// RooCodeUserAgent 对应扩展 src/api/providers/constants.ts 中 DEFAULT_HEADERS 的 User-Agent。
-	RooCodeUserAgent = "RooCode/3.52.1"
-	// EditorType 对应扩展 x-costrict-idea 头，本地 VS Code 稳定版取值为 vscode.env.appName。
-	EditorType = "Visual Studio Code"
+	// DefaultClientVersion 是对外声明的 csc 版本，用于 User-Agent / X-Costrict-Version / 登录参数。
+	//
+	// 必须人工跟进 csc 发版：它与 Router 自身版本（internal/version）无关，Router 是 v1.x
+	// 而 csc 是 4.x，派生会让上游看到不存在的 csc 版本。格式由 TestClientVersionFormat 校验。
+	DefaultClientVersion = "4.2.51"
+	// DefaultURIScheme 对应 csc 登录参数 uri_scheme。
+	DefaultURIScheme = "costrict-cli"
+	// RefererURL 对应 csc fetch.ts 的 HTTP-Referer。
+	RefererURL = "https://github.com/zgsm-ai/costrict-cli"
+	// Title 对应 csc fetch.ts 的 X-Title。
+	Title = "CoStrict-CLI"
+	// ClientIDE 对应 csc fetch.ts 的 zgsm-client-ide。
+	ClientIDE = "cli"
+	// DefaultAgentType 是 csc 的 agent-type 缺省值（toKebabCase(undefined) || "build"）。
+	DefaultAgentType = "build"
 )
 
-// PluginUserAgent 返回扩展对话请求使用的 User-Agent，形如 "RooCode/3.52.1 plugin_vscode/3.0.23"。
-func PluginUserAgent(pluginVersion string) string {
-	return RooCodeUserAgent + " plugin_vscode/" + NormalizePluginVersion(pluginVersion)
+// ClientVersion 是本次运行对外声明的 csc 版本。
+// 与 DefaultClientVersion 相同；单独保留一个变量便于未来按构建注入。
+var ClientVersion = DefaultClientVersion
+
+// PluginVersion 返回登录参数 plugin_version / vscode_version 的值，形如 "costrict-cli-4.2.51"。
+// csc 对这两个参数传同一个值（COSTRICT_PLUGIN_VERSION）。
+func PluginVersion() string {
+	return "costrict-cli-" + ClientVersion
 }
 
-// ApplyDefaultHeaders 写入扩展 DEFAULT_HEADERS 中的公共头，模型列表等非对话请求只带这一组。
-func ApplyDefaultHeaders(h http.Header, pluginVersion string) {
-	h.Set("HTTP-Referer", "https://github.com/RooVetGit/Roo-Cline")
-	h.Set("X-Title", "Roo Code")
-	h.Set("User-Agent", RooCodeUserAgent)
-	h.Set("X-Costrict-Version", NormalizePluginVersion(pluginVersion))
+// UserAgent 返回 csc 对话请求的 User-Agent，形如 "csc/4.2.51"。
+func UserAgent() string {
+	return "csc/" + ClientVersion
 }
 
-// NormalizePluginVersion 在版本为空、无法解析或低于内置版本时返回 DefaultPluginVersion，
-// 避免旧配置里持久化的历史版本号一直被带给上游；更高的版本按原样保留。
-func NormalizePluginVersion(v string) string {
-	return atLeastVersion(v, DefaultPluginVersion)
+// ApplyDefaultHeaders 写入 csc fetch.ts 注入的身份头（对话与模型列表请求共用）。
+// 调用方随后需自行设置 Authorization。
+func ApplyDefaultHeaders(h http.Header) {
+	h.Set("User-Agent", UserAgent())
+	h.Set("HTTP-Referer", RefererURL)
+	h.Set("X-Title", Title)
+	h.Set("X-Costrict-Version", PluginVersion())
+	h.Set("zgsm-client-ide", ClientIDE)
 }
 
-// NormalizeVSCodeVersion 与 NormalizePluginVersion 规则一致，下限为 DefaultVSCodeVersion。
-func NormalizeVSCodeVersion(v string) string {
-	return atLeastVersion(v, DefaultVSCodeVersion)
-}
-
-func atLeastVersion(v, floor string) string {
-	v = strings.TrimSpace(v)
-	if compareVersion(v, floor) < 0 {
-		return floor
+// toKebabCase 把 CamelCase 标识转成 csc 的 agent-type 形式：连续大写视为一组，
+// 数字与大小写交界处插连字符，最后转小写。与 csc fetch.ts 的 toKebabCase 等价。
+func toKebabCase(s string) string {
+	if s == "" {
+		return ""
 	}
-	return v
-}
-
-// compareVersion 按点分数字逐段比较版本号；无法解析的版本视为最低。
-func compareVersion(a, b string) int {
-	pa, okA := parseVersion(a)
-	pb, okB := parseVersion(b)
-	switch {
-	case !okA && !okB:
-		return 0
-	case !okA:
-		return -1
-	case !okB:
-		return 1
-	}
-	for i := 0; i < len(pa) || i < len(pb); i++ {
-		var x, y int
-		if i < len(pa) {
-			x = pa[i]
+	var b strings.Builder
+	runes := []rune(s)
+	for i, r := range runes {
+		prevIsUpper := i > 0 && isUpper(runes[i-1])
+		nextIsLower := i+1 < len(runes) && isLower(runes[i+1])
+		// 大写接小写（如 "HTMLParser" 的 P）：在当前字符前断开。
+		if isUpper(r) && prevIsUpper && nextIsLower {
+			b.WriteRune('-')
 		}
-		if i < len(pb) {
-			y = pb[i]
+		// 小写或数字接大写（如 "buildAgent" 的 A）：在当前字符前断开。
+		if isUpper(r) && i > 0 && !prevIsUpper {
+			b.WriteRune('-')
 		}
-		if x != y {
-			if x < y {
-				return -1
-			}
-			return 1
-		}
+		b.WriteRune(toLower(r))
 	}
-	return 0
+	return b.String()
 }
 
-func parseVersion(v string) ([]int, bool) {
-	if v == "" {
-		return nil, false
+// AgentType 把 agent 名规整成 csc 的 agent-type 头取值；空值返回 DefaultAgentType。
+func AgentType(name string) string {
+	if v := toKebabCase(strings.TrimSpace(name)); v != "" {
+		return v
 	}
-	parts := strings.Split(v, ".")
-	nums := make([]int, len(parts))
-	for i, part := range parts {
-		n, err := strconv.Atoi(part)
-		if err != nil || n < 0 {
-			return nil, false
-		}
-		nums[i] = n
+	return DefaultAgentType
+}
+
+func isUpper(r rune) bool { return r >= 'A' && r <= 'Z' }
+func isLower(r rune) bool { return r >= 'a' && r <= 'z' }
+
+func toLower(r rune) rune {
+	if isUpper(r) {
+		return r + ('a' - 'A')
 	}
-	return nums, true
+	return r
 }

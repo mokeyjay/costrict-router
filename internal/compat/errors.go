@@ -1,6 +1,7 @@
 package compat
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -50,6 +51,43 @@ func extractUpstreamErrorMessage(body []byte) string {
 	}
 	return strings.TrimSpace(string(body))
 }
+
+// gatewayErrorBody 是 CoStrict 网关的错误体形状：error 是一个数组，元素带 ApiError 字符串。
+// 对齐 csc 的 isCoStrictGatewayErrorBody。
+type gatewayErrorBody struct {
+	Error []struct {
+		ApiError string `json:"ApiError"`
+	} `json:"error"`
+}
+
+// IsGatewayError 判断响应体是否是 CoStrict 网关错误。
+//
+// 网关会用 200 状态码（流式时甚至已经发出响应头）承载这类错误，客户端会把它们当成正常响应
+// 解析失败或静默拿到空结果。csc 因此把这类响应改写成 503，Router 同样处理。
+func IsGatewayError(body []byte) bool {
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	if !bytes.HasPrefix(trimmed, []byte("{")) {
+		return false
+	}
+	var probe gatewayErrorBody
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return false
+	}
+	return len(probe.Error) > 0 && probe.Error[0].ApiError != ""
+}
+
+// GatewayErrorMessage 取出网关错误的可读信息。
+func GatewayErrorMessage(body []byte) string {
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	var probe gatewayErrorBody
+	if err := json.Unmarshal(trimmed, &probe); err != nil || len(probe.Error) == 0 {
+		return ""
+	}
+	return probe.Error[0].ApiError
+}
+
+// GatewayErrorStatus 是网关错误归一化后的状态码，与 csc 的 normalizeGatewayErrorResponse 一致。
+const GatewayErrorStatus = http.StatusServiceUnavailable
 
 func openAIErrorType(status int) string {
 	switch status {

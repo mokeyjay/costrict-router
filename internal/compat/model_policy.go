@@ -80,12 +80,41 @@ func ApplyUpstreamModelPolicy(chatBody []byte, overrides map[string]ModelPolicyO
 	}
 
 	// 思考开关与上面的兼容降级正交：任何模型都可能被配置，因此在模型分支之外统一处理。
-	// 覆盖请求里已有的 thinking 字段，override 的语义是"强制"。
-	if ov.DisableThinking {
+	//
+	// 默认行为对齐 csc 的 isOpenAIThinkingEnabled：模型名含 deepseek 时注入 csc 的三件套
+	// （thinking / enable_thinking / chat_template_kwargs），让上游与 csc 直连时行为一致。
+	// 客户端显式带了 thinking 时不覆盖——Router 是代理，客户端的意图优先于 csc 的默认值。
+	//
+	// 配置了 disable_thinking 时改为注入 disabled 并清掉三件套的其余两项：只把 thinking
+	// 改成 disabled 而留着 enable_thinking=true 会自相矛盾，上游可能直接拒绝。
+	switch {
+	case ov.DisableThinking:
 		fields["thinking"] = json.RawMessage(`{"type":"disabled"}`)
+		delete(fields, "enable_thinking")
+		delete(fields, "chat_template_kwargs")
+	case !clientSpecifiedThinking(fields) && isThinkingEnabledModel(requestedModel):
+		fields["thinking"] = json.RawMessage(`{"type":"enabled"}`)
+		fields["enable_thinking"] = json.RawMessage(`true`)
+		fields["chat_template_kwargs"] = json.RawMessage(`{"thinking":true}`)
 	}
 
 	return jsonMarshal(fields)
+}
+
+// clientSpecifiedThinking 判断客户端是否显式带了思考相关字段。
+// 任一字段存在即视为客户端已表达意图，Router 不再注入默认值。
+func clientSpecifiedThinking(fields map[string]json.RawMessage) bool {
+	for _, key := range []string{"thinking", "enable_thinking", "chat_template_kwargs"} {
+		if raw, ok := fields[key]; ok && len(raw) > 0 && string(raw) != "null" {
+			return true
+		}
+	}
+	return false
+}
+
+// isThinkingEnabledModel 对齐 csc 的 isOpenAIThinkingEnabled：模型名含 deepseek 即视为开启思考。
+func isThinkingEnabledModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "deepseek")
 }
 
 // lookupPolicyOverride 按模型名不区分大小写地查找用户覆盖。

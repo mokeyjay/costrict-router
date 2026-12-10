@@ -128,7 +128,7 @@ func (MessagesCodec) DecodeRequest(body []byte) ([]byte, bool, error) {
 			Function: chatToolFunc{
 				Name:        t.Name,
 				Description: t.Description,
-				Parameters:  t.InputSchema,
+				Parameters:  SanitizeJSONSchema(t.InputSchema),
 			},
 		})
 	}
@@ -414,7 +414,7 @@ func (MessagesCodec) EncodeResponse(chatBody []byte, _ bool) ([]byte, error) {
 	stopReason := "end_turn"
 	if len(resp.Choices) > 0 {
 		choice := resp.Choices[0]
-		reasoning, text := resolveReasoning(choice.Message.ReasoningContent, choice.Message.Content)
+		reasoning, text := resolveReasoning(choice.Message.reasoningText(), choice.Message.Content)
 		if reasoning != "" {
 			content = append(content, map[string]any{
 				"type":     "thinking",

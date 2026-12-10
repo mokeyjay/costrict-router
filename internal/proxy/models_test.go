@@ -12,7 +12,7 @@ func TestModelResolverResolve(t *testing.T) {
 	if got, changed := m.Resolve("gpt-5.4", ""); got != "gpt-5.4" || changed {
 		t.Fatalf("空缓存应原样透传，got=%q changed=%v", got, changed)
 	}
-	m.update([]string{"Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"})
+	m.update(idsFrom("Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"))
 	// 已知模型原样返回。
 	if got, changed := m.Resolve("Tencent-kimi-k2.6", ""); got != "Tencent-kimi-k2.6" || changed {
 		t.Fatalf("已知模型不应替换，got=%q changed=%v", got, changed)
@@ -29,7 +29,7 @@ func TestModelResolverResolve(t *testing.T) {
 
 func TestModelResolverPreferredFallback(t *testing.T) {
 	m := NewModelResolver()
-	m.update([]string{"Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"})
+	m.update(idsFrom("Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"))
 	// 配置的兜底模型在可用列表里：未知模型替换为它（而非第一个）。
 	if got, changed := m.Resolve("gpt-5.4", "Tencent-glm-5.1"); got != "Tencent-glm-5.1" || !changed {
 		t.Fatalf("应替换为配置的兜底模型 Tencent-glm-5.1，got=%q changed=%v", got, changed)
@@ -46,7 +46,7 @@ func TestModelResolverPreferredFallback(t *testing.T) {
 
 func TestApplyModelSubstitutionPreservesContent(t *testing.T) {
 	h := &Handler{Models: NewModelResolver()}
-	h.Models.update([]string{"Auto", "Tencent-glm-5.1"})
+	h.Models.update(idsFrom("Auto", "Tencent-glm-5.1"))
 
 	// 含 < > & 的内容必须原样保留（不被 HTML 转义），且仅 model 字段被替换。
 	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"a < b && c > d"}],"stream":true}`)
@@ -72,7 +72,7 @@ func TestApplyModelSubstitutionPreservesContent(t *testing.T) {
 
 func TestApplyModelSubstitutionUsesConfiguredFallback(t *testing.T) {
 	h := &Handler{Models: NewModelResolver()}
-	h.Models.update([]string{"Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"})
+	h.Models.update(idsFrom("Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"))
 	body := []byte(`{"model":"claude-opus-4-5","messages":[]}`)
 	out := h.applyModelSubstitution(body, "Tencent-kimi-k2.6")
 	var got map[string]json.RawMessage
@@ -86,7 +86,7 @@ func TestApplyModelSubstitutionUsesConfiguredFallback(t *testing.T) {
 
 func TestApplyModelSubstitutionKnownModelUnchanged(t *testing.T) {
 	h := &Handler{Models: NewModelResolver()}
-	h.Models.update([]string{"Auto", "Tencent-glm-5.1"})
+	h.Models.update(idsFrom("Auto", "Tencent-glm-5.1"))
 	body := []byte(`{"model":"Tencent-glm-5.1","messages":[]}`)
 	out := h.applyModelSubstitution(body, "")
 	if string(out) != string(body) {
@@ -105,7 +105,7 @@ func TestApplyModelSubstitutionNilResolver(t *testing.T) {
 
 func TestStripClaudeAlias(t *testing.T) {
 	m := NewModelResolver()
-	m.update([]string{"Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"})
+	m.update(idsFrom("Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"))
 	// claude- 前缀 + 还原后是已知模型 → 剥离。
 	if got := m.stripClaudeAlias("claude-Tencent-kimi-k2.6"); got != "Tencent-kimi-k2.6" {
 		t.Fatalf("应剥离为 Tencent-kimi-k2.6, got=%q", got)
@@ -122,7 +122,7 @@ func TestStripClaudeAlias(t *testing.T) {
 
 func TestApplyModelSubstitutionStripsClaudeAlias(t *testing.T) {
 	h := &Handler{Models: NewModelResolver()}
-	h.Models.update([]string{"Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"})
+	h.Models.update(idsFrom("Auto", "Tencent-glm-5.1", "Tencent-kimi-k2.6"))
 	// Claude Code 选了别名模型：应还原成真实上游模型，且不触发兜底。
 	body := []byte(`{"model":"claude-Tencent-kimi-k2.6","messages":[]}`)
 	out := h.applyModelSubstitution(body, "Tencent-glm-5.1")
@@ -312,4 +312,90 @@ func TestConvertToAnthropicModelsFormatInvalidInput(t *testing.T) {
 	if _, ok := convertToAnthropicModelsFormat([]byte(`{"object":"list"}`)); ok {
 		t.Fatal("缺少 data 字段应返回 false")
 	}
+}
+
+// idsFrom 把模型 ID 列表转成只带 ID 的上游模型项，供只看名称的测试用。
+func idsFrom(ids ...string) []upstreamModel {
+	out := make([]upstreamModel, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, upstreamModel{ID: id})
+	}
+	return out
+}
+
+func TestRewriteMaxTokensKey(t *testing.T) {
+	m := NewModelResolver()
+	key := "max_completion_tokens"
+	m.update([]upstreamModel{{ID: "m1", MaxTokensKey: key}, {ID: "m2"}})
+
+	// 上游声明了别的参数名：把 max_tokens 改名，值原样保留。
+	body := h_applyMeta(t, m, `{"model":"m1","max_tokens":1024,"messages":[]}`)
+	if !strings.Contains(body, `"max_completion_tokens":1024`) || strings.Contains(body, `"max_tokens"`) {
+		t.Fatalf("未按上游参数名改写: %s", body)
+	}
+	// 上游没声明：保持客户端原本的写法。
+	body = h_applyMeta(t, m, `{"model":"m2","max_tokens":1024,"messages":[]}`)
+	if !strings.Contains(body, `"max_tokens":1024`) {
+		t.Fatalf("未声明参数名时不应改写: %s", body)
+	}
+	// 客户端没带上限参数：不补。
+	body = h_applyMeta(t, m, `{"model":"m1","messages":[]}`)
+	if strings.Contains(body, "max_") {
+		t.Fatalf("客户端未带上限参数时不应补: %s", body)
+	}
+	// 未知模型：不做任何改写。
+	body = h_applyMeta(t, m, `{"model":"unknown","max_tokens":1024,"messages":[]}`)
+	if !strings.Contains(body, `"max_tokens":1024`) {
+		t.Fatalf("未知模型不应改写: %s", body)
+	}
+}
+
+func TestStripImagesForNonVisionModel(t *testing.T) {
+	m := NewModelResolver()
+	no := false
+	yes := true
+	m.update([]upstreamModel{
+		{ID: "text-only", SupportsImages: &no},
+		{ID: "vision", SupportsImages: &yes},
+		{ID: "undeclared"},
+	})
+
+	withImage := `{"model":"text-only","messages":[{"role":"user","content":[` +
+		`{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]}`
+
+	// 上游显式声明不支持图片：剥离并换成 csc 的提示文本。
+	body := h_applyMeta(t, m, withImage)
+	if strings.Contains(body, "image_url") || strings.Contains(body, "base64,AAA") {
+		t.Fatalf("图片未被剥离: %s", body)
+	}
+	if !strings.Contains(body, "An image was removed") {
+		t.Fatalf("缺少 csc 的提示文本: %s", body)
+	}
+	if !strings.Contains(body, "看图") {
+		t.Fatalf("文本分片不应丢失: %s", body)
+	}
+
+	// 支持图片：原样保留。
+	body = h_applyMeta(t, m, strings.Replace(withImage, "text-only", "vision", 1))
+	if !strings.Contains(body, "image_url") {
+		t.Fatalf("支持图片的模型不应剥离: %s", body)
+	}
+
+	// 上游没声明 supportsImages：不做剥离（csc 只在显式 false 时才剥离）。
+	body = h_applyMeta(t, m, strings.Replace(withImage, "text-only", "undeclared", 1))
+	if !strings.Contains(body, "image_url") {
+		t.Fatalf("上游未声明时不应剥离: %s", body)
+	}
+}
+
+// h_applyMeta 走一遍 Handler.applyUpstreamModelMeta 并返回改写后的 JSON 字符串。
+func h_applyMeta(t *testing.T, m *ModelResolver, body string) string {
+	t.Helper()
+	h := &Handler{Models: m}
+	out := h.applyUpstreamModelMeta([]byte(body))
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(out, &fields); err != nil {
+		t.Fatalf("改写后的请求体不是合法 JSON: %v (%s)", err, out)
+	}
+	return string(out)
 }

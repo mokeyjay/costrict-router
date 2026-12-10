@@ -40,6 +40,7 @@ func SanitizeChatTools(chatBody []byte) ([]byte, error) {
 	}
 	kept := make([]json.RawMessage, 0, len(tools))
 	var droppedTypes []string
+	schemaChanged := false
 	for _, tool := range tools {
 		var probe struct {
 			Type string `json:"type"`
@@ -47,12 +48,14 @@ func SanitizeChatTools(chatBody []byte) ([]byte, error) {
 		_ = json.Unmarshal(tool, &probe)
 		// type 缺失时按 function 宽松处理，保持与上游一致的最大兼容。
 		if probe.Type == "" || probe.Type == "function" {
-			kept = append(kept, tool)
+			normalized, changed := sanitizeToolSchema(tool)
+			schemaChanged = schemaChanged || changed
+			kept = append(kept, normalized)
 			continue
 		}
 		droppedTypes = append(droppedTypes, probe.Type)
 	}
-	if len(droppedTypes) == 0 {
+	if len(droppedTypes) == 0 && !schemaChanged {
 		return chatBody, nil
 	}
 	if len(kept) == 0 {
@@ -64,6 +67,42 @@ func SanitizeChatTools(chatBody []byte) ([]byte, error) {
 	}
 	fields["tools"] = filtered
 	return jsonMarshal(fields)
+}
+
+// sanitizeToolSchema 规范化单个 function 工具的 parameters，规则同 SanitizeJSONSchema。
+// 返回 (改写后的工具, 是否发生改写)；工具形状异常时原样返回。
+func sanitizeToolSchema(tool json.RawMessage) (json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(tool, &fields); err != nil {
+		return tool, false
+	}
+	fnRaw, ok := fields["function"]
+	if !ok {
+		return tool, false
+	}
+	var fn map[string]json.RawMessage
+	if err := json.Unmarshal(fnRaw, &fn); err != nil {
+		return tool, false
+	}
+	paramsRaw, ok := fn["parameters"]
+	if !ok {
+		return tool, false
+	}
+	sanitized := SanitizeJSONSchema(paramsRaw)
+	if string(sanitized) == string(paramsRaw) {
+		return tool, false
+	}
+	fn["parameters"] = sanitized
+	encodedFn, err := jsonMarshal(fn)
+	if err != nil {
+		return tool, false
+	}
+	fields["function"] = encodedFn
+	encodedTool, err := jsonMarshal(fields)
+	if err != nil {
+		return tool, false
+	}
+	return encodedTool, true
 }
 
 func dedupeStrings(in []string) []string {

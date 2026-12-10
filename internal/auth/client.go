@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,11 +13,15 @@ import (
 )
 
 const (
-	LoginPath  = "/oidc-auth/api/v1/plugin/login"
-	TokenPath  = "/oidc-auth/api/v1/plugin/login/token"
-	StatusPath = "/oidc-auth/api/v1/plugin/login/status"
+	LoginPath = "/oidc-auth/api/v1/plugin/login"
+	TokenPath = "/oidc-auth/api/v1/plugin/login/token"
+	// PollInterval 与 MaxPollAttempts 对齐 csc 的 pollLoginToken 默认值（120 次 × 5 秒）。
+	PollInterval    = 5 * time.Second
+	MaxPollAttempts = 120
 )
 
+// LoginParams 是 csc 登录与刷新请求的查询参数。
+// plugin_version 与 vscode_version 在 csc 里是同一个值（COSTRICT_PLUGIN_VERSION）。
 type LoginParams struct {
 	BaseURL       string `json:"base_url"`
 	MachineCode   string `json:"machine_code"`
@@ -38,22 +43,6 @@ type Client struct {
 	Params     LoginParams
 }
 
-type tokenEnvelope struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
-	Code    any    `json:"code"`
-	Data    Tokens `json:"data"`
-}
-
-type statusEnvelope struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
-	Data    struct {
-		State  string `json:"state"`
-		Status string `json:"status"`
-	} `json:"data"`
-}
-
 func NewClient(params LoginParams) *Client {
 	return &Client{
 		HTTPClient: &http.Client{Timeout: 15 * time.Second},
@@ -61,15 +50,16 @@ func NewClient(params LoginParams) *Client {
 	}
 }
 
+// WithDefaults 补齐 csc oauth-params.ts 里 buildOAuthParams 固定带上的参数。
+// 登录与刷新都走同一组取值，保证上游看到的客户端身份一致。
 func (p LoginParams) WithDefaults() LoginParams {
 	if p.Provider == "" {
 		p.Provider = "casdoor"
 	}
-	p.PluginVersion = NormalizePluginVersion(p.PluginVersion)
-	p.VSCodeVersion = NormalizeVSCodeVersion(p.VSCodeVersion)
-	if p.URIScheme == "" {
-		p.URIScheme = "vscode"
-	}
+	version := PluginVersion()
+	p.PluginVersion = version
+	p.VSCodeVersion = version
+	p.URIScheme = DefaultURIScheme
 	return p
 }
 
@@ -102,97 +92,134 @@ func (c *Client) BuildLoginURL() (string, error) {
 	return c.buildURL(LoginPath, true)
 }
 
-func (c *Client) PollToken(ctx context.Context, interval time.Duration) (Tokens, error) {
-	if interval <= 0 {
-		interval = 3 * time.Second
-	}
-	ticker := time.NewTicker(interval)
+// PollToken 轮询登录结果，对齐 csc 的 pollLoginToken：每次尝试前先等一个间隔，
+// 最多 maxAttempts 次；只认 data 下的 token 且要求 state 与本次登录一致。
+func (c *Client) PollToken(ctx context.Context) (Tokens, error) {
+	ticker := time.NewTicker(PollInterval)
 	defer ticker.Stop()
 
-	for {
-		tokens, err := c.GetLoginToken(ctx)
-		if err == nil && tokens.AccessToken != "" && tokens.RefreshToken != "" {
-			return tokens, nil
-		}
+	for attempt := 0; attempt < MaxPollAttempts; attempt++ {
 		select {
 		case <-ctx.Done():
 			return Tokens{}, ctx.Err()
 		case <-ticker.C:
 		}
+		tokens, err := c.pollOnce(ctx)
+		if err != nil {
+			// csc 遇到「state 无效/已过期/登录失败」会立刻终止，其余情况继续轮询。
+			if errors.Is(err, errLoginRejected) {
+				return Tokens{}, err
+			}
+			continue
+		}
+		return tokens, nil
 	}
+	return Tokens{}, fmt.Errorf("登录超时（%s），请重试", PollInterval*MaxPollAttempts)
+}
+
+// errLoginRejected 标记上游明确拒绝本次登录（而非尚未登录），轮询不应继续。
+var errLoginRejected = errors.New("login rejected")
+
+// pollOnce 发一次登录轮询请求，按 csc 的规则判定结果：
+// 非 2xx、success 为假、token 缺失或 state 不匹配都返回错误，交给调用方决定是否继续。
+func (c *Client) pollOnce(ctx context.Context) (Tokens, error) {
+	raw, status, err := c.requestToken(ctx, "", true)
+	if err != nil {
+		return Tokens{}, err
+	}
+	if status < 200 || status >= 300 {
+		return Tokens{}, fmt.Errorf("token 请求失败: HTTP %d", status)
+	}
+	var out struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Error   string `json:"error"`
+		Data    Tokens `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return Tokens{}, err
+	}
+	if !out.Success {
+		message := firstNonEmpty(out.Message, out.Error, "Unknown error")
+		if strings.Contains(message, "invalid") || strings.Contains(message, "expired") || strings.Contains(message, "failed") {
+			return Tokens{}, fmt.Errorf("%w: %s", errLoginRejected, message)
+		}
+		return Tokens{}, errors.New(message)
+	}
+	if out.Data.AccessToken == "" || out.Data.RefreshToken == "" {
+		return Tokens{}, errors.New("响应缺少 access_token 或 refresh_token")
+	}
+	if out.Data.State != c.Params.State {
+		return Tokens{}, fmt.Errorf("state 不匹配: %s", out.Data.State)
+	}
+	return out.Data, nil
 }
 
 func (c *Client) GetLoginToken(ctx context.Context) (Tokens, error) {
-	return c.requestToken(ctx, "", true)
+	return c.pollOnce(ctx)
 }
 
+// RefreshToken 用 refresh_token 换取新 token，对齐 csc 的 refreshCoStrictToken：
+// token 可能平铺或包在 data 下，只要两个 token 都在即视为成功。
 func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (Tokens, error) {
-	return c.requestToken(ctx, refreshToken, false)
+	raw, status, err := c.requestToken(ctx, refreshToken, false)
+	if err != nil {
+		return Tokens{}, err
+	}
+	tokens, ok := unwrapTokenResponse(raw)
+	if !ok {
+		return Tokens{}, fmt.Errorf("token 刷新失败: HTTP %d %s", status, strings.TrimSpace(string(raw)))
+	}
+	if status < 200 || status >= 300 {
+		return Tokens{}, fmt.Errorf("token 刷新失败: HTTP %d", status)
+	}
+	if tokens.State == "" {
+		tokens.State = c.Params.State
+	}
+	return tokens, nil
 }
 
-func (c *Client) CheckStatus(ctx context.Context, accessToken string) error {
-	// 登录完成后再次校验服务端状态，避免只拿到 token 但会话未真正生效。
-	rawURL, err := c.buildURL(StatusPath, accessToken == "")
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	if accessToken != "" {
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-	}
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("登录状态校验失败: HTTP %d", resp.StatusCode)
-	}
-	var out statusEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return err
-	}
-	if !out.Success || out.Data.Status != "logged_in" {
-		return fmt.Errorf("登录状态不是 logged_in: %s", out.Message)
-	}
-	return nil
-}
-
-func (c *Client) requestToken(ctx context.Context, bearer string, includeMachine bool) (Tokens, error) {
-	// 统一处理登录轮询和刷新 token，两种请求只在 bearer 与 machine_code 上有差异。
+// requestToken 发出 token 请求并返回原始响应体与状态码，由调用方按各自协议判定结果。
+func (c *Client) requestToken(ctx context.Context, bearer string, includeMachine bool) ([]byte, int, error) {
 	rawURL, err := c.buildURL(TokenPath, includeMachine)
 	if err != nil {
-		return Tokens{}, err
+		return nil, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return Tokens{}, err
+		return nil, 0, err
 	}
+	req.Header.Set("Accept", "application/json")
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return Tokens{}, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Tokens{}, fmt.Errorf("token 请求失败: HTTP %d", resp.StatusCode)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, resp.StatusCode, err
 	}
-	var out tokenEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return Tokens{}, err
+	return raw, resp.StatusCode, nil
+}
+
+// unwrapTokenResponse 从响应体里取出 access_token / refresh_token，兼容 data 包裹与平铺两种形状。
+func unwrapTokenResponse(raw []byte) (Tokens, bool) {
+	var envelope struct {
+		Tokens
+		Data Tokens `json:"data"`
 	}
-	if !out.Success {
-		return Tokens{}, fmt.Errorf("token 请求失败: %s", out.Message)
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return Tokens{}, false
 	}
-	if out.Data.State == "" {
-		out.Data.State = c.Params.State
+	for _, candidate := range []Tokens{envelope.Data, envelope.Tokens} {
+		if candidate.AccessToken != "" && candidate.RefreshToken != "" {
+			return candidate, true
+		}
 	}
-	return out.Data, nil
+	return Tokens{}, false
 }
 
 func (c *Client) buildURL(path string, includeMachine bool) (string, error) {
@@ -223,4 +250,13 @@ func (c *Client) httpClient() *http.Client {
 		return c.HTTPClient
 	}
 	return http.DefaultClient
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }

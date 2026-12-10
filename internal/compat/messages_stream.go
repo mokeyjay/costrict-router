@@ -165,10 +165,10 @@ func (s *anthropicStreamState) consume(chunk chatChunk) error {
 	choice := chunk.Choices[0]
 	delta := choice.Delta
 
-	// 1. 思考内容（reasoning_content 字段）
-	if delta.ReasoningContent != nil && *delta.ReasoningContent != "" {
+	// 1. 思考内容（reasoning_content / reasoning / reasoning_details 三种上游写法）
+	if reasoning := delta.reasoningText(); reasoning != "" {
 		s.sawReasoningField = true
-		s.emitReasoning(*delta.ReasoningContent)
+		s.emitReasoning(reasoning)
 	}
 
 	// 2. 普通文本（可能内联 <think> 标签，需先剥离）

@@ -244,9 +244,10 @@ func (s *responsesStreamState) consume(chunk chatChunk) error {
 	choice := chunk.Choices[0]
 	delta := choice.Delta
 
-	if delta.ReasoningContent != nil && *delta.ReasoningContent != "" {
+	// 思考内容（reasoning_content / reasoning / reasoning_details 三种上游写法）
+	if reasoning := delta.reasoningText(); reasoning != "" {
 		s.sawReasoningField = true
-		s.emitReasoning(*delta.ReasoningContent)
+		s.emitReasoning(reasoning)
 	}
 
 	if delta.Content != nil && *delta.Content != "" {
